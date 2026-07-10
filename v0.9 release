@@ -1,0 +1,128 @@
+# v0.9 — Referee Assignment, Draw Reset, Category Config, Live Scoring Fix & KO Interaction Unification
+
+Branch: `feature/match-assign-config-reset` (based off `master`)
+
+## Summary
+
+This release adds three new organizer-facing features (match-to-referee assignment,
+resetting a draw, and editing category configuration after creation), fixes a
+real seeding bug in knockout bracket generation, fixes a score-jumping bug in
+referee live scoring under production network conditions, and unifies how
+organizers interact with knockout matches so the bracket view is no longer a
+second-class citizen next to the match list.
+
+## Features added
+
+### 1. Match → Referee assignment
+Organizers can assign/unassign an individual match to the referee queue directly
+from its match card (bracket, list, or pool view). Referees only see matches
+explicitly assigned to them, instead of every live-eligible match in the
+tournament.
+- New `matches.assigned_to_referee` column (`backend/internal/db/006_referee_assignment.sql`).
+- `Store.SetMatchRefereeAssignment`, `PATCH /matches/{matchID}/referee-assignment`.
+- `GetRefereeMatches` now filters on `assigned_to_referee = true`.
+- "Assign to referee" / "Unassign from referee" button on every match card.
+
+### 2. Reset Draw
+Lets an organizer wipe all generated pools, fixtures, brackets, scores, and
+results for a category and start over, **without** touching registered
+entrants or category configuration.
+- `Store.ResetCategory`, `POST /categories/{categoryID}/reset`.
+- "Reset Draw" button + confirmation modal in the category header, visible
+  whenever the category is past `created`.
+
+### 3. Category Configuration editing
+Organizers can edit match config (points to win, must-win-by, max points,
+best-of), pool match config, and pool/format config after category creation —
+previously this was fixed at creation time.
+- `Store.UpdateCategoryConfig`, `PATCH /categories/{categoryID}/config`.
+- Editing is only permitted while `category.status == "created"` (match config
+  is read live by scoring/validation, not snapshotted into generated matches,
+  so editing after generation would silently change rules under already-live
+  matches).
+- New `CategoryConfigEditor` panel, shown in the "created" phase across round
+  robin, knockout, and pool→knockout formats.
+
+### 4. Manual Advance Bye
+A structural bye (a round-1 slot with only one real entrant) can now be
+advanced on demand from its match card, rather than only being resolved in
+bulk at bracket finalization.
+- `Store.AdvanceBye` (shares its core mutation logic with the existing bulk
+  finalize path via `advanceByeMatch`), `POST /matches/{matchID}/advance-bye`.
+- Rejects the call if the match isn't a genuine round-1 bye, or if the
+  category is still in `pool_play` (where a still-unresolved slot may be
+  waiting on a different pool, not a real bye).
+
+### 5. KO Bracket / KO List interaction unification
+Previously, clicking a match in the KO Bracket only opened the score-submit
+modal — everything else (undo, swap, referee assignment, bye advancement) was
+only reachable from the KO List. Now both views share the same click target:
+- Clicking a match opens the existing Submit Score modal, with a new
+  "Match controls" link that switches to a new `MatchControlsModal` exposing
+  the same actions the list already had (Undo, Swap, Referee assignment,
+  Advance Bye) — and back again.
+- No new business logic — the controls modal calls the exact same gated
+  callbacks the list's match cards already used; those callbacks were
+  extracted once per section (`gatedActions`/`gatedKoActions`) so both the
+  list and the bracket stay wired to the same state.
+- Fixed a latent gap where clicking a *completed* bracket match did nothing —
+  it's now reachable and opens straight into the controls view (for Undo).
+
+## Bug fixes
+
+### Pool → Knockout same-pool round-1 rematch
+`GenerateKnockoutFromPools` previously seeded the knockout bracket by sorting
+all qualifiers globally (pool position → game diff → point diff) and numbering
+them in order — which could occasionally pair two players from the *same*
+pool against each other in knockout round 1. Fixed by computing each
+qualifier's seed directly from their pool order and in-pool rank using the
+standard crossover convention (A1 vs B2, B1 vs A2, ...), which mathematically
+guarantees no round-1 rematch. Falls back to the old global-sort behavior only
+for pool counts the crossover math doesn't yet cover (kept as a safety net,
+not a regression — matches prior behavior exactly in that case).
+Covered by 4 new tests in `backend/internal/engine/poolcrossover_test.go`.
+
+### Referee live-scoring score jumping under production latency
+Rapidly tapping +1/-1 in the referee scoring screen could make the displayed
+score jump around or revert on production (not reproducible on localhost).
+Root cause: every tap fired its own independent request with no in-flight
+guard, and the response handler unconditionally overwrote local state with
+whatever came back — under real network latency, an older tap's response
+could arrive *after* a newer tap's and clobber the display with stale data.
+The backend was never the problem (point updates are already transactional
+and row-locked). Fixed with a request-sequence guard in
+`frontend/src/pages/RefereeScoring.tsx`: a response is only applied if it's
+still the most recently issued request; stale responses are discarded. No
+architecture change, no backend change.
+
+## Explicitly out of scope for this branch
+
+Progressive Knockout (generating the bracket immediately with placeholder
+labels and resolving slots incrementally as pools complete, plus its
+generalized any-pool-count crossover math) was built and tested in an earlier
+session but is **not** part of this branch — it lives on
+`feature/pool-knockout-refactor` and was deliberately left out here to keep
+this release scoped to the assignment/reset/config/scoring-fix work.
+
+## Verification
+
+- `go build ./... && go vet ./... && go test ./...` — clean (one pre-existing,
+  unrelated failure: `TestDistributePools`, not touched by this branch).
+- `npm run build` (`tsc -b && vite build`) — clean.
+- `npx eslint` on all touched frontend files — clean (one pre-existing,
+  unrelated warning in `CategoryPage.tsx`).
+- Not done: an authenticated live-browser click-through. The only backend
+  config available in this environment points at the production Supabase DB
+  (no local DB), and authenticated testing would need real Google OAuth or the
+  admin PIN — so this wasn't exercised end-to-end in a browser here. Worth a
+  manual pass before/after deploying, particularly the new KO controls modal
+  and the referee-scoring fix under real network conditions.
+
+## Housekeeping
+
+Added `.gitattributes` (`* text=auto eol=lf`) after discovering every file
+touched this session had been silently converted to CRLF by a Windows-side
+git config, while the rest of the repo is LF — without it, the diff for this
+branch looked like it touched 4000+ lines instead of the ~1,400 actually
+changed. Re-normalized the index with `git add --renormalize .`; the diff
+stat below is the real one.
